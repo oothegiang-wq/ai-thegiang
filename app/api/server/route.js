@@ -33,21 +33,36 @@ export async function POST(req) {
     const body = await req.json();
     const { action } = body;
 
-    // 1. Đăng nhập / Đồng bộ trạng thái người dùng
+    // 1. Đăng nhập / Đồng bộ trạng thái người dùng (Có kiểm tra mật khẩu cho Admin)
     if (action === "login") {
       const name = (body.username || "").trim();
-      if (!name) return NextResponse.json({ error: "Thiếu tên tài khoản" }, { status: 400 });
+      const password = (body.password || "").trim();
+      if (!name) {
+        return NextResponse.json({ error: "Thiếu tên tài khoản" }, { status: 400 });
+      }
 
       const isAdmin = name.toUpperCase() === "NGUYỄN THẾ GIANG";
+      const requiredAdminPass = (process.env.ADMIN_PASS || "thegiang2026").trim();
+
+      if (isAdmin && password !== requiredAdminPass) {
+        return NextResponse.json(
+          { error: "Sai mật khẩu tài khoản NGUYỄN THẾ GIANG!" },
+          { status: 401 }
+        );
+      }
+
       if (serverStore.maintenance && !isAdmin) {
-        return NextResponse.json({ error: "Máy chủ đang bảo trì, chỉ Admin được truy cập!" }, { status: 403 });
+        return NextResponse.json(
+          { error: "Máy chủ đang bảo trì, chỉ Admin được truy cập!" },
+          { status: 403 }
+        );
       }
 
       if (!serverStore.users[name]) {
         serverStore.users[name] = {
           role: isAdmin ? "admin" : "member",
           verified: isAdmin,
-          tier: isAdmin ? "ADMIN" : "FREE",
+          tier: isAdmin ? "VIP 80K" : "FREE",
           online: true,
           lastSeen: new Date().toISOString(),
         };
@@ -56,7 +71,11 @@ export async function POST(req) {
         serverStore.users[name].lastSeen = new Date().toISOString();
       }
 
-      return NextResponse.json({ ok: true, user: serverStore.users[name], store: serverStore });
+      return NextResponse.json({
+        ok: true,
+        user: serverStore.users[name],
+        store: serverStore,
+      });
     }
 
     // 2. Gửi tin nhắn đồng bộ chung
@@ -102,9 +121,10 @@ export async function POST(req) {
         });
       }
 
+      const modelName = "models/gemini-3.5-flash-lite";
       const endpoint = apiKey.startsWith("AIza")
-        ? `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`
-        : "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+        ? `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`
+        : `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent`;
 
       const headers = { "Content-Type": "application/json" };
       if (!apiKey.startsWith("AIza")) {

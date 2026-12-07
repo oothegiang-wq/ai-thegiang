@@ -4,7 +4,8 @@ const ADMIN_NAME = "NGUYỄN THẾ GIANG";
 const DEFAULT_ADMIN_PASS = (process.env.ADMIN_PASS || "thegiang2026").trim();
 
 let db = {
-  chatMutedAll: false,
+  publicMutedAll: false,
+  dmMutedAll: false,
   announcement: "Chào mừng đến với hệ thống AI-TheGiang!",
   users: {
     [ADMIN_NAME]: {
@@ -13,7 +14,8 @@ let db = {
       role: "admin",
       verified: true,
       banned: false,
-      muted: false,
+      mutedPublic: false,
+      mutedDm: false,
       kickedAt: 0,
       avatar: "",
       aiCount: 0,
@@ -31,7 +33,10 @@ let db = {
       time: "Hệ thống",
     },
   ],
+  // Tin nhắn 1-1 giữa bất kỳ 2 tài khoản nào (userA <-> userB)
   directMessages: [],
+  // Nhóm chat nhiều người: [{ id, name, creator, members: [], messages: [] }]
+  groups: [],
 };
 
 function todayKey() {
@@ -49,7 +54,14 @@ function isAdminUser(name, pass) {
   );
 }
 
+function makePairKey(a, b) {
+  return [a.trim(), b.trim()].sort((x, y) => x.localeCompare(y)).join("::");
+}
+
 function sanitizePublic(requesterName) {
+  const reqClean = (requesterName || "").trim();
+  const isReqAdmin = reqClean.toUpperCase() === ADMIN_NAME;
+
   const usersPublic = {};
   Object.values(db.users).forEach((u) => {
     usersPublic[u.username] = {
@@ -57,7 +69,8 @@ function sanitizePublic(requesterName) {
       role: u.role,
       verified: u.verified,
       banned: u.banned,
-      muted: u.muted,
+      mutedPublic: u.mutedPublic,
+      mutedDm: u.mutedDm,
       kickedAt: u.kickedAt,
       avatar: u.avatar,
       aiCount: u.aiDate === todayKey() ? u.aiCount : 0,
@@ -65,24 +78,32 @@ function sanitizePublic(requesterName) {
     };
   });
 
-  const isReqAdmin = requesterName?.trim().toUpperCase() === ADMIN_NAME;
+  // Admin xem được toàn bộ đoạn chat 1-1 của mọi thành viên; thành viên chỉ xem cuộc trò chuyện có mặt mình
   const visibleDirect = db.directMessages.filter((m) =>
-    isReqAdmin ? true : m.roomUser === requesterName
+    isReqAdmin ? true : m.from === reqClean || m.to === reqClean
+  );
+
+  // Admin xem được mọi nhóm; thành viên xem nhóm mình tham gia
+  const visibleGroups = db.groups.filter((g) =>
+    isReqAdmin ? true : g.members.includes(reqClean)
   );
 
   return {
-    chatMutedAll: db.chatMutedAll,
+    publicMutedAll: db.publicMutedAll,
+    dmMutedAll: db.dmMutedAll,
     announcement: db.announcement,
     users: usersPublic,
     publicMessages: db.publicMessages,
     directMessages: visibleDirect,
+    groups: visibleGroups,
   };
 }
 
-async function callGeminiWithFallback(apiKey, payload) {
+async function callGeminiSmart(apiKey, payload) {
   const models = [
+    "models/gemini-2.5-pro",
+    "models/gemini-2.5-flash",
     "models/gemini-3.5-flash-lite",
-    "models/gemini-2.5-flash-lite",
     "models/gemini-2.0-flash",
   ];
 
@@ -98,28 +119,40 @@ async function callGeminiWithFallback(apiKey, payload) {
     if (!apiKey.startsWith("AIza")) headers["x-goog-api-key"] = apiKey;
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ...payload,
+            generationConfig: {
+              temperature: 0.7,
+              maxOutputTokens: 4096,
+            },
+          }),
+        });
+        const data = await res.json();
 
-      if (res.ok) {
-        const text =
-          data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-          "AI không xuất ra nội dung văn bản.";
-        return { ok: true, text };
+        if (res.ok) {
+          const parts = data?.candidates?.[0]?.content?.parts || [];
+          const text = parts
+            .map((p) => p.text || "")
+            .join("\n")
+            .trim();
+          if (text) return { ok: true, text };
+        }
+
+        lastStatus = res.status;
+        lastMsg = data?.error?.message || `Lỗi ${res.status}`;
+
+        if (res.status === 503 || res.status === 429) {
+          await new Promise((r) => setTimeout(r, 650));
+          continue;
+        }
+        break;
+      } catch (err) {
+        lastMsg = err.message;
       }
-
-      lastStatus = res.status;
-      lastMsg = data?.error?.message || `Lỗi ${res.status}`;
-
-      if (res.status === 503 || res.status === 429) {
-        await new Promise((r) => setTimeout(r, 700));
-        continue;
-      }
-      break;
     }
   }
 
@@ -165,7 +198,8 @@ export async function POST(req) {
         role: "member",
         verified: false,
         banned: false,
-        muted: false,
+        mutedPublic: false,
+        mutedDm: false,
         kickedAt: 0,
         avatar: body.avatar || "",
         aiCount: 0,
@@ -219,6 +253,7 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, store: sanitizePublic(username) });
     }
 
+    // Gửi tin nhắn Kênh Chat chung
     if (action === "send_public") {
       const { sender, text, image, location } = body;
       const user = db.users[sender];
@@ -226,9 +261,9 @@ export async function POST(req) {
       if (user.banned) return NextResponse.json({ error: "Tài khoản đang bị BAN." }, { status: 403 });
 
       const isAd = user.role === "admin";
-      if (!isAd && (db.chatMutedAll || user.muted)) {
+      if (!isAd && (db.publicMutedAll || user.mutedPublic)) {
         return NextResponse.json(
-          { error: "Admin đã tạm khóa tính năng chat của bạn!" },
+          { error: "Admin đã cấm bạn nhắn tin ở Kênh Chat chung!" },
           { status: 403 }
         );
       }
@@ -242,47 +277,141 @@ export async function POST(req) {
         location: location || null,
         time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
       });
-      if (db.publicMessages.length > 80) db.publicMessages.shift();
+      if (db.publicMessages.length > 100) db.publicMessages.shift();
 
       return NextResponse.json({ ok: true, store: sanitizePublic(user.username) });
     }
 
+    // Gửi tin nhắn riêng 1-1 (giữa Admin <-> Thành viên hoặc Thành viên <-> Thành viên)
     if (action === "send_direct") {
-      const { sender, roomUser, text, image, location } = body;
+      const { sender, recipient, text, image, location } = body;
       const user = db.users[sender];
       if (!user) return NextResponse.json({ error: "Chưa đăng nhập." }, { status: 401 });
+      if (user.banned) return NextResponse.json({ error: "Tài khoản đang bị BAN." }, { status: 403 });
 
-      const targetRoom = user.role === "admin" ? roomUser : user.username;
-      if (!targetRoom) return NextResponse.json({ error: "Thiếu người nhận." }, { status: 400 });
+      const toUser = (recipient || "").trim();
+      if (!toUser || !db.users[toUser]) {
+        return NextResponse.json({ error: "Người nhận không tồn tại." }, { status: 400 });
+      }
+
+      const isAd = user.role === "admin";
+      if (!isAd && (db.dmMutedAll || user.mutedDm)) {
+        return NextResponse.json(
+          { error: "Admin đã cấm bạn nhắn tin riêng / chat với Admin!" },
+          { status: 403 }
+        );
+      }
 
       user.lastActive = Date.now();
       db.directMessages.push({
         id: Date.now(),
-        roomUser: targetRoom,
-        sender: user.username,
+        pairKey: makePairKey(user.username, toUser),
+        from: user.username,
+        to: toUser,
         text: (text || "").trim(),
         image: image || "",
         location: location || null,
         read: false,
         time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
       });
-      if (db.directMessages.length > 150) db.directMessages.shift();
+      if (db.directMessages.length > 300) db.directMessages.shift();
 
       return NextResponse.json({ ok: true, store: sanitizePublic(user.username) });
     }
 
     if (action === "mark_read") {
-      const { reader, roomUser } = body;
-      const isAd = reader?.trim().toUpperCase() === ADMIN_NAME;
-      db.directMessages.forEach((m) => {
-        const matchRoom = isAd ? (!roomUser || m.roomUser === roomUser) : m.roomUser === reader;
-        if (matchRoom && m.sender !== reader) {
-          m.read = true;
-        }
-      });
-      return NextResponse.json({ ok: true, store: sanitizePublic(reader) });
+      const { reader, partner } = body;
+      const rClean = (reader || "").trim();
+      const pClean = (partner || "").trim();
+      if (rClean && pClean) {
+        db.directMessages.forEach((m) => {
+          if (m.from === pClean && m.to === rClean) {
+            m.read = true;
+          }
+        });
+      }
+      return NextResponse.json({ ok: true, store: sanitizePublic(rClean) });
     }
 
+    // Tạo nhóm chat nhiều người
+    if (action === "create_group") {
+      const { creator, groupName, members } = body;
+      const user = db.users[creator];
+      if (!user) return NextResponse.json({ error: "Chưa đăng nhập." }, { status: 401 });
+      const cleanName = (groupName || "").trim();
+      if (!cleanName) {
+        return NextResponse.json({ error: "Vui lòng nhập tên nhóm." }, { status: 400 });
+      }
+
+      const uniqueMembers = Array.from(
+        new Set([user.username, ...(Array.isArray(members) ? members : [])])
+      ).filter((m) => Boolean(db.users[m]));
+
+      if (uniqueMembers.length < 2) {
+        return NextResponse.json(
+          { error: "Cần chọn ít nhất 1 thành viên khác để tạo nhóm." },
+          { status: 400 }
+        );
+      }
+
+      const newGroup = {
+        id: `grp_${Date.now()}`,
+        name: cleanName,
+        creator: user.username,
+        members: uniqueMembers,
+        messages: [
+          {
+            id: Date.now(),
+            sender: user.username,
+            text: `Đã tạo nhóm "${cleanName}" (${uniqueMembers.join(", ")})`,
+            image: "",
+            location: null,
+            time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+          },
+        ],
+      };
+
+      db.groups.unshift(newGroup);
+      return NextResponse.json({
+        ok: true,
+        groupId: newGroup.id,
+        store: sanitizePublic(user.username),
+      });
+    }
+
+    // Gửi tin nhắn trong nhóm chat
+    if (action === "send_group") {
+      const { sender, groupId, text, image, location } = body;
+      const user = db.users[sender];
+      if (!user) return NextResponse.json({ error: "Chưa đăng nhập." }, { status: 401 });
+      if (user.banned) return NextResponse.json({ error: "Tài khoản đang bị BAN." }, { status: 403 });
+
+      const group = db.groups.find((g) => g.id === groupId);
+      if (!group) return NextResponse.json({ error: "Không tìm thấy nhóm." }, { status: 404 });
+
+      const isAd = user.role === "admin";
+      if (!isAd && !group.members.includes(user.username)) {
+        return NextResponse.json({ error: "Bạn không thuộc nhóm này." }, { status: 403 });
+      }
+      if (!isAd && (db.dmMutedAll || user.mutedDm)) {
+        return NextResponse.json({ error: "Admin đã tạm khóa quyền nhắn nhóm của bạn!" }, { status: 403 });
+      }
+
+      user.lastActive = Date.now();
+      group.messages.push({
+        id: Date.now(),
+        sender: user.username,
+        text: (text || "").trim(),
+        image: image || "",
+        location: location || null,
+        time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }),
+      });
+      if (group.messages.length > 120) group.messages.shift();
+
+      return NextResponse.json({ ok: true, store: sanitizePublic(user.username) });
+    }
+
+    // Bảng điều khiển Admin
     if (action === "admin_panel") {
       const { adminUser, adminPass, op, target } = body;
       if (!isAdminUser(adminUser || "", adminPass || "")) {
@@ -299,14 +428,16 @@ export async function POST(req) {
         });
       }
 
-      if (op === "toggle_mute_all") db.chatMutedAll = !db.chatMutedAll;
+      if (op === "toggle_mute_public_all") db.publicMutedAll = !db.publicMutedAll;
+      if (op === "toggle_mute_dm_all") db.dmMutedAll = !db.dmMutedAll;
       if (op === "announcement") db.announcement = (body.value || "").trim();
 
       const tUser = target ? db.users[target] : null;
       if (tUser && tUser.username !== ADMIN_NAME) {
         if (op === "toggle_verify") tUser.verified = !tUser.verified;
         if (op === "toggle_ban") tUser.banned = !tUser.banned;
-        if (op === "toggle_mute_user") tUser.muted = !tUser.muted;
+        if (op === "toggle_mute_public") tUser.mutedPublic = !tUser.mutedPublic;
+        if (op === "toggle_mute_dm") tUser.mutedDm = !tUser.mutedDm;
         if (op === "kick_user") tUser.kickedAt = Date.now();
       }
 
@@ -317,6 +448,7 @@ export async function POST(req) {
       });
     }
 
+    // Hỏi AI giải câu khó + ảnh + giới hạn 20 lượt/ngày nếu chưa có tick xanh
     if (action === "ask_ai") {
       const { username, prompt, imageData, history } = body;
       const user = db.users[username];
@@ -348,7 +480,7 @@ export async function POST(req) {
         parts.push({ text: prompt.trim() });
       } else if (imageData) {
         parts.push({
-          text: "Hãy phân tích, giải bài tập hoặc hỗ trợ xử lý chi tiết bức ảnh này bằng tiếng Việt.",
+          text: "Hãy phân tích, giải chi tiết bài tập hoặc hỗ trợ xử lý bức ảnh này từng bước một bằng tiếng Việt.",
         });
       }
 
@@ -360,7 +492,7 @@ export async function POST(req) {
 
       const contents = [];
       if (Array.isArray(history)) {
-        history.slice(-8).forEach((h) => {
+        history.slice(-10).forEach((h) => {
           if (h.text) {
             contents.push({
               role: h.role === "ai" ? "model" : "user",
@@ -371,11 +503,11 @@ export async function POST(req) {
       }
       contents.push({ role: "user", parts });
 
-      const result = await callGeminiWithFallback(apiKey, {
+      const result = await callGeminiSmart(apiKey, {
         systemInstruction: {
           parts: [
             {
-              text: "Bạn là trợ lý AI thông minh của hệ thống AI-TheGiang. Trả lời chi tiết, chính xác, giải thích rõ ràng các bài tập khó, sáng tác hay và hướng dẫn chi tiết ý tưởng ghép/xử lý ảnh bằng tiếng Việt.",
+              text: "Bạn là trợ lý AI cao cấp của hệ thống AI-TheGiang. Với mọi câu hỏi khó (toán nâng cao, vật lý, hóa học, văn học, lập trình, suy luận logic, phân tích ảnh), hãy trình bày lời giải từng bước rõ ràng, lập luận chặt chẽ và đưa ra đáp án chính xác nhất bằng tiếng Việt.",
             },
           ],
         },

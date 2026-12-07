@@ -1,245 +1,441 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useEffect, useState } from "react";
 
-export default function Home() {
+const STORAGE_KEY = "ai_thegiang_session_v1";
+
+export default function HomePage() {
   const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [currentUser, setCurrentUser] = useState(null);
-  const [store, setStore] = useState({ maintenance: false, announcement: "", users: {}, messages: [] });
-  const [tab, setTab] = useState("chat"); // chat | ai | admin
-  const [msgInput, setMsgInput] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [restoring, setRestoring] = useState(true);
+
+  const [activeTab, setActiveTab] = useState("chat");
+  const [store, setStore] = useState({
+    maintenance: false,
+    announcement: "Chào mừng đến với hệ thống AI-TheGiang!",
+    users: {},
+    messages: [],
+  });
+
+  const [chatInput, setChatInput] = useState("");
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiReply, setAiReply] = useState("");
   const [loadingAi, setLoadingAi] = useState(false);
-  const [adminKey, setAdminKey] = useState("thegiang2026");
-  const [newNotice, setNewNotice] = useState("");
-  const [error, setError] = useState("");
 
-  // Tự động đồng bộ dữ liệu từ máy chủ mỗi 3 giây
-  const syncServer = async () => {
+  const [adminPassInput, setAdminPassInput] = useState("");
+  const [announcementInput, setAnnouncementInput] = useState("");
+  const [targetUser, setTargetUser] = useState("");
+  const [targetTier, setTargetTier] = useState("VIP 80K");
+  const [adminStatus, setAdminStatus] = useState("");
+
+  async function refreshStore() {
     try {
-      const res = await fetch("/api/server");
+      const res = await fetch("/api/server", { cache: "no-store" });
+      if (!res.ok) return;
       const data = await res.json();
       setStore(data);
     } catch {}
-  };
+  }
 
   useEffect(() => {
-    syncServer();
-    const timer = setInterval(syncServer, 3000);
-    return () => clearInterval(timer);
+    let active = true;
+    async function initSession() {
+      await refreshStore();
+      try {
+        const savedRaw = localStorage.getItem(STORAGE_KEY);
+        if (savedRaw) {
+          const saved = JSON.parse(savedRaw);
+          if (saved?.username) {
+            const res = await fetch("/api/server", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "login",
+                username: saved.username,
+                password: saved.password || "",
+              }),
+            });
+            const data = await res.json();
+            if (active && res.ok && data.ok) {
+              setCurrentUser({ name: saved.username, ...data.user });
+              setStore(data.store);
+              if (saved.password) setAdminPassInput(saved.password);
+              setRestoring(false);
+              return;
+            }
+            localStorage.removeItem(STORAGE_KEY);
+          }
+        }
+      } catch {}
+      if (active) setRestoring(false);
+    }
+
+    initSession();
+    const timer = setInterval(refreshStore, 4000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, []);
 
-  const handleLogin = async () => {
-    setError("");
+  async function handleLogin(e) {
+    e.preventDefault();
+    setAuthError("");
+    const cleanName = username.trim();
+    const cleanPass = password.trim();
+    if (!cleanName) {
+      setAuthError("Vui lòng nhập tên tài khoản.");
+      return;
+    }
+
     const res = await fetch("/api/server", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "login", username }),
+      body: JSON.stringify({
+        action: "login",
+        username: cleanName,
+        password: cleanPass,
+      }),
     });
     const data = await res.json();
-    if (!res.ok) return setError(data.error || "Lỗi đăng nhập");
-    setCurrentUser(username.trim());
-    setStore(data.store);
-  };
+    if (!res.ok) {
+      setAuthError(data.error || "Đăng nhập thất bại.");
+      return;
+    }
 
-  const sendMessage = async () => {
-    if (!msgInput.trim()) return;
-    const text = msgInput;
-    setMsgInput("");
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ username: cleanName, password: cleanPass })
+    );
+    setCurrentUser({ name: cleanName, ...data.user });
+    setStore(data.store);
+    if (cleanPass) setAdminPassInput(cleanPass);
+    setPassword("");
+  }
+
+  function handleLogout() {
+    localStorage.removeItem(STORAGE_KEY);
+    setCurrentUser(null);
+    setUsername("");
+    setPassword("");
+    setActiveTab("chat");
+  }
+
+  async function handleSendMessage(e) {
+    e.preventDefault();
+    if (!chatInput.trim() || !currentUser) return;
+    const text = chatInput.trim();
+    setChatInput("");
     const res = await fetch("/api/server", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "send_message", sender: currentUser, text }),
+      body: JSON.stringify({
+        action: "send_message",
+        sender: currentUser.name,
+        text,
+      }),
     });
     const data = await res.json();
     if (data.store) setStore(data.store);
-  };
+  }
 
-  const askAI = async () => {
-    if (!aiPrompt.trim()) return;
+  async function handleAskAi(e) {
+    e.preventDefault();
+    if (!aiPrompt.trim() || loadingAi) return;
     setLoadingAi(true);
-    setAiReply("");
+    setAiReply("Đang xử lý từ máy chủ...");
+    try {
+      const res = await fetch("/api/server", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ask_ai",
+          prompt: aiPrompt.trim(),
+        }),
+      });
+      const data = await res.json();
+      setAiReply(data.reply || data.error || "Không nhận được phản hồi từ AI.");
+    } catch {
+      setAiReply("Lỗi kết nối tới máy chủ.");
+    } finally {
+      setLoadingAi(false);
+    }
+  }
+
+  async function handleAdminAction(type, extra = {}) {
+    setAdminStatus("");
     const res = await fetch("/api/server", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "ask_ai", prompt: aiPrompt }),
+      body: JSON.stringify({
+        action: "admin_update",
+        adminKey: adminPassInput,
+        type,
+        ...extra,
+      }),
     });
     const data = await res.json();
-    setAiReply(data.reply || data.error);
-    setLoadingAi(false);
-  };
+    if (!res.ok) {
+      setAdminStatus(data.error || "Thao tác thất bại.");
+      return;
+    }
+    setStore(data.store);
+    setAdminStatus("Đã cập nhật máy chủ thành công.");
+  }
 
-  const adminAction = async (type, targetUser = "", value = "") => {
-    const res = await fetch("/api/server", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "admin_update", adminKey, type, targetUser, value }),
-    });
-    const data = await res.json();
-    if (!res.ok) alert(data.error);
-    else setStore(data.store);
-  };
-
-  const BlueTick = () => (
-    <span style={{ display: "inline-block", marginLeft: 5, background: "#1d9bf0", color: "#fff", borderRadius: "50%", width: 16, height: 16, fontSize: 11, textAlign: "center", lineHeight: "16px", fontWeight: "bold" }}>
-      ✓
-    </span>
-  );
-
-  if (!currentUser) {
+  if (restoring) {
     return (
-      <main style={{ minHeight: "100vh", background: "#090d16", color: "#fff", fontFamily: "system-ui", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
-        <div style={{ width: "100%", maxWidth: 380, background: "#111827", padding: 24, borderRadius: 16, border: "1px solid #1f2937" }}>
-          <h2 style={{ margin: "0 0 8px", textAlign: "center" }}>AI-THEGIANG SERVER</h2>
-          <p style={{ color: "#9ca3af", fontSize: 13, textAlign: "center", marginBottom: 20 }}>
-            {store.maintenance ? "⚠️ Hệ thống đang bảo trì" : "🟢 Máy chủ đang hoạt động trực tuyến"}
-          </p>
-          <input
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            placeholder="Nhập tên tài khoản (VD: NGUYỄN THẾ GIANG)"
-            style={{ width: "100%", padding: 12, borderRadius: 10, border: "1px solid #374151", background: "#1f2937", color: "#fff", marginBottom: 12, boxSizing: "border-box" }}
-          />
-          {error && <p style={{ color: "#f87171", fontSize: 13, margin: "0 0 12px" }}>{error}</p>}
-          <button
-            onClick={handleLogin}
-            style={{ width: "100%", padding: 12, borderRadius: 10, border: "none", background: "#2563eb", color: "#fff", fontWeight: "bold", cursor: "pointer" }}
-          >
-            Vào Hệ Thống
-          </button>
-        </div>
+      <main className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-4">
+        <div className="text-sm text-slate-400">Đang khôi phục phiên đăng nhập...</div>
       </main>
     );
   }
 
-  const me = store.users[currentUser] || {};
+  if (!currentUser) {
+    const needsPassword = username.trim().toUpperCase() === "NGUYỄN THẾ GIANG";
+    return (
+      <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl"
+        >
+          <h1 className="text-xl font-bold text-white">Đăng nhập AI-TheGiang</h1>
+          <p className="text-xs text-slate-400">
+            Phiên đăng nhập sẽ được lưu tự động trên trình duyệt khi tải lại trang.
+          </p>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">Tên tài khoản</label>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="Nhập tên tài khoản (VD: NGUYỄN THẾ GIANG)"
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Mật khẩu {needsPassword ? "(Bắt buộc cho tài khoản Admin)" : "(Tùy chọn cho thành viên)"}
+            </label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={needsPassword ? "Nhập mật khẩu Admin" : "Nhập mật khẩu nếu có"}
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+            />
+          </div>
+          {authError && (
+            <div className="rounded-xl bg-rose-950/60 border border-rose-800 px-3 py-2 text-xs text-rose-300">
+              {authError}
+            </div>
+          )}
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-blue-600 hover:bg-blue-500 py-2.5 text-sm font-semibold text-white transition"
+          >
+            Vào hệ thống
+          </button>
+        </form>
+      </main>
+    );
+  }
+
+  const liveUser = store.users?.[currentUser.name] || currentUser;
+  const isAdmin = liveUser.role === "admin" || currentUser.name.toUpperCase() === "NGUYỄN THẾ GIANG";
 
   return (
-    <main style={{ minHeight: "100vh", background: "#090d16", color: "#fff", fontFamily: "system-ui", maxWidth: 600, margin: "0 auto", padding: 14 }}>
-      {/* Header */}
-      <div style={{ background: "#111827", padding: 14, borderRadius: 14, border: "1px solid #1f2937", marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-4 max-w-2xl mx-auto space-y-4">
+      <header className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center justify-between gap-3">
         <div>
-          <div style={{ fontWeight: "bold", fontSize: 15 }}>
-            {currentUser} {me.verified && <BlueTick />}
+          <div className="flex items-center gap-1.5 font-bold text-white">
+            <span>{currentUser.name}</span>
+            {liveUser.verified && (
+              <span
+                title="Đã xác minh"
+                className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-sky-500 text-white text-[10px]"
+              >
+                ✓
+              </span>
+            )}
           </div>
-          <div style={{ fontSize: 12, color: "#60a5fa" }}>Gói: {me.tier || "FREE"} • Đồng bộ trực tiếp</div>
+          <div className="text-xs text-slate-400">
+            Gói: {liveUser.tier || "FREE"} • Đồng bộ trực tiếp
+          </div>
         </div>
-        <button onClick={() => setCurrentUser(null)} style={{ background: "#374151", color: "#fff", border: "none", padding: "6px 12px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}>
+        <button
+          onClick={handleLogout}
+          className="rounded-xl bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200"
+        >
           Đăng xuất
         </button>
-      </div>
+      </header>
 
-      {/* Thông báo máy chủ */}
-      <div style={{ background: "#1e293b", padding: "10px 14px", borderRadius: 10, fontSize: 13, color: "#fbbf24", marginBottom: 12 }}>
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl px-4 py-3 text-xs text-slate-200">
         📢 {store.announcement}
       </div>
 
-      {/* Thanh chuyển tab */}
-      <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-        <button onClick={() => setTab("chat")} style={{ flex: 1, padding: 10, borderRadius: 10, border: "none", background: tab === "chat" ? "#2563eb" : "#1f2937", color: "#fff", fontWeight: "bold" }}>
+      <nav className="grid grid-cols-3 gap-2">
+        <button
+          onClick={() => setActiveTab("chat")}
+          className={`rounded-xl py-2.5 text-xs font-semibold ${
+            activeTab === "chat" ? "bg-blue-600 text-white" : "bg-slate-900 text-slate-300 border border-slate-800"
+          }`}
+        >
           💬 Kênh Chung
         </button>
-        <button onClick={() => setTab("ai")} style={{ flex: 1, padding: 10, borderRadius: 10, border: "none", background: tab === "ai" ? "#2563eb" : "#1f2937", color: "#fff", fontWeight: "bold" }}>
+        <button
+          onClick={() => setActiveTab("ai")}
+          className={`rounded-xl py-2.5 text-xs font-semibold ${
+            activeTab === "ai" ? "bg-blue-600 text-white" : "bg-slate-900 text-slate-300 border border-slate-800"
+          }`}
+        >
           🤖 Trợ Lý AI
         </button>
-        {me.role === "admin" && (
-          <button onClick={() => setTab("admin")} style={{ flex: 1, padding: 10, borderRadius: 10, border: "none", background: tab === "admin" ? "#dc2626" : "#1f2937", color: "#fff", fontWeight: "bold" }}>
+        {isAdmin && (
+          <button
+            onClick={() => setActiveTab("admin")}
+            className={`rounded-xl py-2.5 text-xs font-semibold ${
+              activeTab === "admin" ? "bg-rose-600 text-white" : "bg-slate-900 text-rose-300 border border-slate-800"
+            }`}
+          >
             🛡️ Admin
           </button>
         )}
-      </div>
+      </nav>
 
-      {/* Tab 1: Chat đồng bộ đa thiết bị */}
-      {tab === "chat" && (
-        <div style={{ background: "#111827", borderRadius: 14, padding: 14, border: "1px solid #1f2937" }}>
-          <div style={{ height: 340, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 }}>
-            {store.messages.map((m) => (
-              <div key={m.id} style={{ background: "#1f2937", padding: 10, borderRadius: 10 }}>
-                <div style={{ fontSize: 12, fontWeight: "bold", color: "#93c5fd", marginBottom: 4 }}>
-                  {m.sender} {m.verified && <BlueTick />} <span style={{ color: "#6b7280", fontWeight: "normal" }}>• {m.time}</span>
+      {activeTab === "chat" && (
+        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <div className="space-y-2 max-h-80 overflow-y-auto">
+            {(store.messages || []).map((m) => (
+              <div key={m.id} className="bg-slate-950/80 border border-slate-800/80 rounded-xl p-3">
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <span className="font-semibold text-white flex items-center gap-1">
+                    {m.sender}
+                    {m.verified && (
+                      <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-sky-500 text-white text-[9px]">
+                        ✓
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-slate-500">{m.time}</span>
                 </div>
-                <div style={{ fontSize: 14 }}>{m.text}</div>
+                <p className="text-sm text-slate-200 whitespace-pre-wrap">{m.text}</p>
               </div>
             ))}
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+          <form onSubmit={handleSendMessage} className="flex gap-2">
             <input
-              value={msgInput}
-              onChange={(e) => setMsgInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && sendMessage()}
-              placeholder="Nhắn tin đồng bộ tới tất cả thiết bị..."
-              style={{ flex: 1, padding: 10, borderRadius: 10, border: "1px solid #374151", background: "#1f2937", color: "#fff" }}
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="Nhập tin nhắn đồng bộ..."
+              className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-sm text-white outline-none focus:border-blue-500"
             />
-            <button onClick={sendMessage} style={{ padding: "0 16px", borderRadius: 10, border: "none", background: "#2563eb", color: "#fff", fontWeight: "bold" }}>
+            <button
+              type="submit"
+              className="rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-semibold text-white"
+            >
               Gửi
             </button>
-          </div>
-        </div>
+          </form>
+        </section>
       )}
 
-      {/* Tab 2: AI Server ẩn API Key */}
-      {tab === "ai" && (
-        <div style={{ background: "#111827", borderRadius: 14, padding: 14, border: "1px solid #1f2937" }}>
-          <textarea
-            rows={3}
-            value={aiPrompt}
-            onChange={(e) => setAiPrompt(e.target.value)}
-            placeholder="Nhập câu hỏi cho AI xử lý trên máy chủ Vercel..."
-            style={{ width: "100%", padding: 10, borderRadius: 10, border: "1px solid #374151", background: "#1f2937", color: "#fff", marginBottom: 10, boxSizing: "border-box" }}
-          />
-          <button onClick={askAI} disabled={loadingAi} style={{ width: "100%", padding: 10, borderRadius: 10, border: "none", background: "#10b981", color: "#fff", fontWeight: "bold" }}>
-            {loadingAi ? "Máy chủ đang xử lý..." : "Gửi yêu cầu AI"}
-          </button>
+      {activeTab === "ai" && (
+        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <form onSubmit={handleAskAi} className="space-y-3">
+            <textarea
+              rows={3}
+              value={aiPrompt}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              placeholder="Nhập câu hỏi cho Trợ Lý AI..."
+              className="w-full rounded-xl bg-slate-950 border border-slate-700 p-3 text-sm text-white outline-none focus:border-blue-500"
+            />
+            <button
+              type="submit"
+              disabled={loadingAi}
+              className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 py-2.5 text-sm font-semibold text-white"
+            >
+              {loadingAi ? "Đang gửi..." : "Gửi yêu cầu AI"}
+            </button>
+          </form>
           {aiReply && (
-            <div style={{ marginTop: 14, background: "#1f2937", padding: 12, borderRadius: 10, fontSize: 14, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 text-sm text-slate-100 whitespace-pre-wrap">
               {aiReply}
             </div>
           )}
-        </div>
+        </section>
       )}
 
-      {/* Tab 3: Bảng điều khiển Admin */}
-      {tab === "admin" && me.role === "admin" && (
-        <div style={{ background: "#111827", borderRadius: 14, padding: 14, border: "1px solid #1f2937", display: "flex", flexDirection: "column", gap: 14 }}>
-          <div>
-            <label style={{ fontSize: 12, color: "#9ca3af" }}>Mã xác thực Admin (ADMIN_PASS):</label>
-            <input value={adminKey} onChange={(e) => setAdminKey(e.target.value)} style={{ width: "100%", padding: 8, borderRadius: 8, border: "1px solid #374151", background: "#1f2937", color: "#fff", marginTop: 4, boxSizing: "border-box" }} />
-          </div>
-
+      {activeTab === "admin" && isAdmin && (
+        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          <h2 className="text-sm font-bold text-white">Bảng điều khiển Admin</h2>
+          <input
+            type="password"
+            value={adminPassInput}
+            onChange={(e) => setAdminPassInput(e.target.value)}
+            placeholder="Nhập mã bảo mật Admin (ADMIN_PASS)"
+            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+          />
           <button
-            onClick={() => adminAction("toggle_maintenance")}
-            style={{ padding: 10, borderRadius: 10, border: "none", background: store.maintenance ? "#16a34a" : "#dc2626", color: "#fff", fontWeight: "bold" }}
+            type="button"
+            onClick={() => handleAdminAction("toggle_maintenance")}
+            className="w-full rounded-xl bg-amber-600 hover:bg-amber-500 py-2 text-xs font-semibold text-white"
           >
-            {store.maintenance ? "🟢 Tắt chế độ bảo trì" : "🔴 Bật bảo trì (Chặn thành viên thường)"}
+            {store.maintenance ? "Tắt chế độ bảo trì" : "Bật chế độ bảo trì"}
           </button>
-
-          <div style={{ display: "flex", gap: 8 }}>
-            <input value={newNotice} onChange={(e) => setNewNotice(e.target.value)} placeholder="Nội dung thông báo mới..." style={{ flex: 1, padding: 8, borderRadius: 8, border: "1px solid #374151", background: "#1f2937", color: "#fff" }} />
-            <button onClick={() => adminAction("announcement", "", newNotice)} style={{ padding: "0 12px", borderRadius: 8, border: "none", background: "#2563eb", color: "#fff" }}>
-              Đổi
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={announcementInput}
+              onChange={(e) => setAnnouncementInput(e.target.value)}
+              placeholder="Nội dung thông báo mới..."
+              className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+            />
+            <button
+              type="button"
+              onClick={() => handleAdminAction("announcement", { value: announcementInput })}
+              className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white"
+            >
+              Lưu thông báo
             </button>
           </div>
-
-          <div>
-            <div style={{ fontWeight: "bold", fontSize: 14, marginBottom: 8 }}>Danh sách thành viên ({Object.keys(store.users).length})</div>
-            {Object.entries(store.users).map(([name, info]) => (
-              <div key={name} style={{ background: "#1f2937", padding: 10, borderRadius: 10, marginBottom: 8, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                <div>
-                  <span style={{ fontWeight: "bold", fontSize: 13 }}>{name}</span> {info.verified && <BlueTick />}
-                  <div style={{ fontSize: 11, color: "#9ca3af" }}>Gói: {info.tier}</div>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button onClick={() => adminAction("toggle_verify", name)} style={{ padding: "4px 8px", borderRadius: 6, border: "none", background: "#0284c7", color: "#fff", fontSize: 11 }}>
-                    {info.verified ? "Gỡ Tick" : "Cấp Tick"}
-                  </button>
-                  <button onClick={() => adminAction("set_tier", name, info.tier === "VIP 50K" ? "FREE" : "VIP 50K")} style={{ padding: "4px 8px", borderRadius: 6, border: "none", background: "#d97706", color: "#fff", fontSize: 11 }}>
-                    Đổi VIP 50K
-                  </button>
-                </div>
-              </div>
-            ))}
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={targetUser}
+              onChange={(e) => setTargetUser(e.target.value)}
+              placeholder="Tên người dùng mục tiêu"
+              className="rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+            />
+            <input
+              type="text"
+              value={targetTier}
+              onChange={(e) => setTargetTier(e.target.value)}
+              placeholder="Gói (VD: VIP 80K)"
+              className="rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
+            />
           </div>
-        </div>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => handleAdminAction("toggle_verify", { targetUser })}
+              className="rounded-xl bg-sky-600 py-2 text-xs font-semibold text-white"
+            >
+              Đổi Tick Xanh
+            </button>
+            <button
+              type="button"
+              onClick={() => handleAdminAction("set_tier", { targetUser, value: targetTier })}
+              className="rounded-xl bg-indigo-600 py-2 text-xs font-semibold text-white"
+            >
+              Cập nhật Gói
+            </button>
+          </div>
+          {adminStatus && <div className="text-xs text-emerald-400">{adminStatus}</div>}
+        </section>
       )}
     </main>
   );

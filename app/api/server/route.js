@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 
-// Bộ nhớ đồng bộ trên máy chủ (hoạt động ngay lập tức không cần cài thêm database ngoài)
+// Bộ nhớ đồng bộ trên máy chủ
 let serverStore = {
   maintenance: false,
   announcement: "Chào mừng đến với hệ thống AI-TheGiang!",
@@ -95,25 +95,41 @@ export async function POST(req) {
 
     // 4. Hỏi AI qua máy chủ (Giấu kín GEMINI_API_KEY trên Vercel)
     if (action === "ask_ai") {
-      const apiKey = process.env.GEMINI_API_KEY;
+      const apiKey = (process.env.GEMINI_API_KEY || "").trim();
       if (!apiKey) {
         return NextResponse.json({
           reply: "Máy chủ đã nhận câu hỏi! Hãy thêm biến GEMINI_API_KEY trong phần Environment Variables trên Vercel để kích hoạt AI trả lời tự động.",
         });
       }
 
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: body.prompt }] }],
-          }),
-        }
-      );
+      const endpoint = apiKey.startsWith("AIza")
+        ? `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`
+        : "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+
+      const headers = { "Content-Type": "application/json" };
+      if (!apiKey.startsWith("AIza")) {
+        headers["x-goog-api-key"] = apiKey;
+      }
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: body.prompt }] }],
+        }),
+      });
+
       const data = await res.json();
-      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || "Không nhận được phản hồi từ AI.";
+      if (!res.ok) {
+        return NextResponse.json({
+          reply: `Lỗi từ Google AI (${res.status}): ${data?.error?.message || "Kiểm tra lại GEMINI_API_KEY trên Vercel"}`,
+        });
+      }
+
+      const reply =
+        data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+        data?.candidates?.[0]?.finishReason ||
+        "AI không xuất ra nội dung văn bản.";
       return NextResponse.json({ reply });
     }
 

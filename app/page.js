@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 
-const SAVED_ACCOUNTS_KEY = "ai_thegiang_saved_accounts_v4";
-const ACTIVE_SESSION_KEY = "ai_thegiang_active_session_v4";
+const SAVED_ACCOUNTS_KEY = "ai_thegiang_saved_accounts_v5";
+const ACTIVE_SESSION_KEY = "ai_thegiang_active_session_v5";
 const AI_CHAT_PREFIX = "ai_thegiang_ai_chat_24h_";
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 
@@ -95,6 +95,7 @@ export default function Page() {
 
   const [tab, setTab] = useState("ai");
   const [store, setStore] = useState({
+    maintenance: false,
     publicMutedAll: false,
     dmMutedAll: false,
     announcement: "Chào mừng đến với hệ thống AI-TheGiang!",
@@ -126,7 +127,8 @@ export default function Page() {
   const [pubLocation, setPubLocation] = useState(null);
   const [chatErr, setChatErr] = useState("");
 
-  // Chat riêng 1-1
+  // Chat riêng 1-1: tự gõ tìm tên
+  const [dmSearchQuery, setDmSearchQuery] = useState("");
   const [dmPersonA, setDmPersonA] = useState("");
   const [dmPersonB, setDmPersonB] = useState("");
   const [dmText, setDmText] = useState("");
@@ -136,6 +138,7 @@ export default function Page() {
   // Nhóm chat nhiều người
   const [activeGroupId, setActiveGroupId] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
+  const [groupMemberSearch, setGroupMemberSearch] = useState("");
   const [selectedMembers, setSelectedMembers] = useState([]);
   const [grpText, setGrpText] = useState("");
   const [grpImage, setGrpImage] = useState("");
@@ -149,13 +152,25 @@ export default function Page() {
   function showToast(msg) {
     setToastBanner(msg);
     try {
-      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+      if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
         new Notification("AI-TheGiang", { body: msg });
       }
     } catch {}
   }
 
   function processIncomingStore(nextStore, activeUsername) {
+    if (nextStore?.lockedOut) {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      setCurrentUser(null);
+      setAuthError(nextStore.error || "Hệ thống đang bảo trì!");
+      setStore((prev) => ({ ...prev, maintenance: true }));
+      return;
+    }
+
     setStore(nextStore);
 
     const pubList = nextStore.publicMessages || [];
@@ -168,7 +183,9 @@ export default function Page() {
         setUnreadPublic((c) => c + 1);
       }
       if (lastPub.sender !== activeUsername) {
-        showToast(`Tin nhắn Kênh Chat từ ${lastPub.sender}: ${lastPub.text || "[Đã gửi ảnh/vị trí]"}`);
+        showToast(
+          `Tin nhắn Kênh Chat từ ${lastPub.sender}: ${lastPub.text || "[Đã gửi ảnh/vị trí]"}`
+        );
       }
     }
 
@@ -182,7 +199,9 @@ export default function Page() {
         setUnreadDm((c) => c + 1);
       }
       if (lastDm.from !== activeUsername) {
-        showToast(`Tin nhắn riêng từ ${lastDm.from}: ${lastDm.text || "[Đã gửi ảnh/vị trí]"}`);
+        showToast(
+          `Tin nhắn riêng từ ${lastDm.from}: ${lastDm.text || "[Đã gửi ảnh/vị trí]"}`
+        );
       }
     }
 
@@ -199,7 +218,9 @@ export default function Page() {
         setUnreadGroup((c) => c + 1);
       }
       if (lastGrp.sender !== activeUsername) {
-        showToast(`Nhóm "${lastGrp.groupName}" • ${lastGrp.sender}: ${lastGrp.text || "[Đã gửi ảnh/vị trí]"}`);
+        showToast(
+          `Nhóm "${lastGrp.groupName}" • ${lastGrp.sender}: ${lastGrp.text || "[Đã gửi ảnh/vị trí]"}`
+        );
       }
     }
   }
@@ -244,7 +265,11 @@ export default function Page() {
     let alive = true;
     async function init() {
       try {
-        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+        if (
+          typeof window !== "undefined" &&
+          "Notification" in window &&
+          Notification.permission === "default"
+        ) {
           Notification.requestPermission().catch(() => {});
         }
         const listRaw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
@@ -278,6 +303,9 @@ export default function Page() {
               setBooting(false);
               return;
             }
+            if (alive && data?.error && act.username.toUpperCase() !== "NGUYỄN THẾ GIANG") {
+              setAuthError(data.error);
+            }
             localStorage.removeItem(ACTIVE_SESSION_KEY);
           }
         }
@@ -306,6 +334,12 @@ export default function Page() {
   useEffect(() => {
     if (!currentUser) return;
     const meLive = store.users?.[currentUser.username];
+    if (store.maintenance && currentUser.role !== "admin") {
+      localStorage.removeItem(ACTIVE_SESSION_KEY);
+      setCurrentUser(null);
+      setAuthError("Máy chủ đang BẢO TRÌ! Tất cả thành viên tạm thời không đăng nhập được.");
+      return;
+    }
     if (meLive?.banned) {
       localStorage.removeItem(ACTIVE_SESSION_KEY);
       setCurrentUser(null);
@@ -319,7 +353,6 @@ export default function Page() {
     }
   }, [store, currentUser]);
 
-  // Thiết lập mặc định đối tượng chat 1-1
   useEffect(() => {
     if (!currentUser) return;
     const others = Object.keys(store.users || {}).filter((n) => n !== currentUser.username);
@@ -329,13 +362,15 @@ export default function Page() {
     } else {
       setDmPersonA(currentUser.username);
       if (!dmPersonB) {
-        const adminKey = others.find((n) => n.toUpperCase() === "NGUYỄN THẾ GIANG") || others[0] || "NGUYỄN THẾ GIANG";
+        const adminKey =
+          others.find((n) => n.toUpperCase() === "NGUYỄN THẾ GIANG") ||
+          others[0] ||
+          "NGUYỄN THẾ GIANG";
         setDmPersonB(adminKey);
       }
     }
   }, [currentUser, store.users, dmPersonA, dmPersonB]);
 
-  // Thiết lập mặc định nhóm chat đang mở
   useEffect(() => {
     if (!activeGroupId && (store.groups || []).length > 0) {
       setActiveGroupId(store.groups[0].id);
@@ -475,10 +510,11 @@ export default function Page() {
     setChatErr("");
     if (!dmText.trim() && !dmImage && !dmLocation) return;
 
-    const senderName = currentUser.role === "admin" ? dmPersonA || currentUser.username : currentUser.username;
+    const senderName =
+      currentUser.role === "admin" ? dmPersonA || currentUser.username : currentUser.username;
     const recipientName = dmPersonB;
     if (!recipientName) {
-      setChatErr("Hãy chọn người nhận tin nhắn.");
+      setChatErr("Hãy gõ và chọn tên người muốn nhắn tin.");
       return;
     }
 
@@ -553,9 +589,12 @@ export default function Page() {
     }
     setNewGroupName("");
     setSelectedMembers([]);
+    setGroupMemberSearch("");
     if (data.groupId) setActiveGroupId(data.groupId);
     if (data.store) processIncomingStore(data.store, currentUser.username);
-    showToast(`Đã tạo nhóm "${data.store?.groups?.find((g) => g.id === data.groupId)?.name || "mới"}"!`);
+    showToast(
+      `Đã tạo nhóm "${data.store?.groups?.find((g) => g.id === data.groupId)?.name || "mới"}"!`
+    );
   }
 
   async function handleSendGroup(e) {
@@ -717,7 +756,8 @@ export default function Page() {
     .chat-img { max-width: 220px; max-height: 220px; border-radius: 10px; margin-top: 6px; display: block; object-fit: cover; cursor: zoom-in; }
     .map-link { display: inline-block; margin-top: 6px; color: #38bdf8; font-weight: 700; font-size: 12px; text-decoration: none; }
     .online-list { display: flex; flex-wrap: wrap; gap: 8px; }
-    .user-chip { background: #070b14; border: 1px solid #1e293b; border-radius: 999px; padding: 5px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+    .user-chip { background: #070b14; border: 1px solid #1e293b; border-radius: 999px; padding: 5px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .user-chip.selected { border-color: #38bdf8; background: #172554; }
     .secret-box { background: #070b14; border: 1px solid #334155; border-radius: 12px; padding: 10px; margin-bottom: 8px; font-size: 12px; }
     .saved-item { display: flex; justify-content: space-between; align-items: center; background: #070b14; border: 1px solid #1e293b; border-radius: 11px; padding: 8px 12px; margin-top: 8px; font-size: 12px; }
     .composer-dock { border-top: 1px solid #1e293b; padding-top: 10px; margin-top: 4px; }
@@ -746,6 +786,12 @@ export default function Page() {
           <div className="card auth-card">
             <h1 className="title">AI-TheGiang</h1>
             <p className="sub">Đăng nhập hoặc tạo tài khoản để truy cập máy chủ</p>
+
+            {store.maintenance && (
+              <div className="err">
+                🚧 Hệ thống đang trong chế độ BẢO TRÌ. Chỉ tài khoản Admin mới đăng nhập được!
+              </div>
+            )}
 
             <div className="mode-switch">
               <button
@@ -797,7 +843,10 @@ export default function Page() {
               </div>
 
               <div className="field">
-                <label className="label" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                <label
+                  className="label"
+                  style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+                >
                   <input
                     type="checkbox"
                     checked={rememberCreds}
@@ -817,7 +866,9 @@ export default function Page() {
                 <div className="label">Tài khoản đã lưu (chuyển nhanh):</div>
                 {savedAccounts.map((acc) => (
                   <div key={acc.username} className="saved-item">
-                    <span><strong>{acc.username}</strong></span>
+                    <span>
+                      <strong>{acc.username}</strong>
+                    </span>
                     <button
                       type="button"
                       className="btn btn-sm btn-gray"
@@ -842,9 +893,17 @@ export default function Page() {
   const usedToday = liveMe.aiCount || 0;
   const quotaText = liveMe.verified ? "Không giới hạn (Tick Xanh)" : `${usedToday}/20 lượt hôm nay`;
 
+  const candidatePartners = allUsersList.filter(
+    (u) =>
+      u.username !== (isAdmin ? dmPersonA || currentUser.username : currentUser.username) &&
+      (!dmSearchQuery.trim() ||
+        u.username.toLowerCase().includes(dmSearchQuery.trim().toLowerCase()))
+  );
+
   const currentPairKey = pairKeyOf(dmPersonA, dmPersonB);
   const filteredDms = (store.directMessages || []).filter((m) => m.pairKey === currentPairKey);
-  const activeGroup = (store.groups || []).find((g) => g.id === activeGroupId) || (store.groups || [])[0] || null;
+  const activeGroup =
+    (store.groups || []).find((g) => g.id === activeGroupId) || (store.groups || [])[0] || null;
 
   return (
     <>
@@ -853,7 +912,11 @@ export default function Page() {
       {previewImg && (
         <div className="modal-backdrop" onClick={() => setPreviewImg("")}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <img src={previewImg} alt="" style={{ maxWidth: "85vw", maxHeight: "72vh", borderRadius: 12, objectFit: "contain" }} />
+            <img
+              src={previewImg}
+              alt=""
+              style={{ maxWidth: "85vw", maxHeight: "72vh", borderRadius: 12, objectFit: "contain" }}
+            />
             <div className="row">
               <a
                 href={previewImg}
@@ -872,6 +935,12 @@ export default function Page() {
       )}
 
       <div className="wrap">
+        {store.maintenance && isAdmin && (
+          <div className="err" style={{ fontWeight: 800 }}>
+            🚧 ĐANG BẬT CHẾ ĐỘ BẢO TRÌ: Tất cả thành viên bị chặn, chỉ Admin hoạt động bình thường.
+          </div>
+        )}
+
         {toastBanner && (
           <div className="toast-bar">
             <span>🔔 {toastBanner}</span>
@@ -886,12 +955,21 @@ export default function Page() {
             <label style={{ cursor: "pointer" }} title="Đổi Avatar">
               <div className="avt">
                 {liveMe.avatar ? (
-                  <img src={liveMe.avatar} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                  <img
+                    src={liveMe.avatar}
+                    alt=""
+                    style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                  />
                 ) : (
                   currentUser.username.slice(0, 2).toUpperCase()
                 )}
               </div>
-              <input type="file" accept="image/*" onChange={handleAvatarChange} style={{ display: "none" }} />
+              <input
+                type="file"
+                accept="image/*"
+                onChange={handleAvatarChange}
+                style={{ display: "none" }}
+              />
             </label>
             <div>
               <div style={{ fontWeight: 800, fontSize: 15 }}>
@@ -899,7 +977,11 @@ export default function Page() {
                 {liveMe.verified && <span className="tick">✓</span>}
               </div>
               <div style={{ fontSize: 12, color: "#94a3b8" }}>
-                AI: {quotaText} • <span className="online-pill"><span className="dot" />online</span>
+                AI: {quotaText} •{" "}
+                <span className="online-pill">
+                  <span className="dot" />
+                  online
+                </span>
               </div>
             </div>
           </div>
@@ -909,26 +991,41 @@ export default function Page() {
           </button>
         </div>
 
-        <div className="server-banner">
-          📢 THÔNG BÁO SERVER: {store.announcement}
-        </div>
+        <div className="server-banner">📢 THÔNG BÁO SERVER: {store.announcement}</div>
 
         <div className="card" style={{ marginBottom: 12, padding: 12 }}>
           <div className="label">Thành viên đang hoạt động:</div>
           <div className="online-list">
             {onlineUsers.map((u) => (
               <span key={u.username} className="user-chip">
-                {u.avatar && <img src={u.avatar} alt="" style={{ width: 18, height: 18, borderRadius: "50%", objectFit: "cover" }} />}
+                {u.avatar && (
+                  <img
+                    src={u.avatar}
+                    alt=""
+                    style={{ width: 18, height: 18, borderRadius: "50%", objectFit: "cover" }}
+                  />
+                )}
                 <span>{u.username}</span>
-                {u.verified && <span className="tick" style={{ width: 13, height: 13, fontSize: 8 }}>✓</span>}
-                <span className="online-pill"><span className="dot" />online</span>
+                {u.verified && (
+                  <span className="tick" style={{ width: 13, height: 13, fontSize: 8 }}>
+                    ✓
+                  </span>
+                )}
+                <span className="online-pill">
+                  <span className="dot" />
+                  online
+                </span>
               </span>
             ))}
           </div>
         </div>
 
         <div className="tabs">
-          <button type="button" className={`tab-btn ${tab === "ai" ? "active" : ""}`} onClick={() => setTab("ai")}>
+          <button
+            type="button"
+            className={`tab-btn ${tab === "ai" ? "active" : ""}`}
+            onClick={() => setTab("ai")}
+          >
             🤖 Hỏi AI
           </button>
           <button
@@ -1001,7 +1098,12 @@ export default function Page() {
             {aiImage && (
               <div style={{ marginBottom: 8 }}>
                 <img src={aiImage} alt="" className="chat-img" onClick={() => setPreviewImg(aiImage)} />
-                <button type="button" className="btn btn-sm btn-gray" style={{ marginTop: 4 }} onClick={() => setAiImage("")}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gray"
+                  style={{ marginTop: 4 }}
+                  onClick={() => setAiImage("")}
+                >
                   Bỏ ảnh
                 </button>
               </div>
@@ -1053,14 +1155,23 @@ export default function Page() {
                       <div className="user-meta" style={{ gap: 7 }}>
                         <div className="avt avt-sm">
                           {senderObj.avatar ? (
-                            <img src={senderObj.avatar} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                            <img
+                              src={senderObj.avatar}
+                              alt=""
+                              style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                            />
                           ) : (
                             (m.sender || "U").slice(0, 2).toUpperCase()
                           )}
                         </div>
                         <strong>{m.sender}</strong>
                         {senderObj.verified && <span className="tick">✓</span>}
-                        {senderObj.online && <span className="online-pill"><span className="dot" />online</span>}
+                        {senderObj.online && (
+                          <span className="online-pill">
+                            <span className="dot" />
+                            online
+                          </span>
+                        )}
                       </div>
                       <span style={{ color: "#64748b", fontSize: 11 }}>{m.time}</span>
                     </div>
@@ -1074,17 +1185,31 @@ export default function Page() {
                           onClick={() => setPreviewImg(m.image)}
                         />
                         <div className="row" style={{ marginTop: 4 }}>
-                          <button type="button" className="btn btn-sm btn-gray" onClick={() => setPreviewImg(m.image)}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-gray"
+                            onClick={() => setPreviewImg(m.image)}
+                          >
                             🔍 Xem ảnh
                           </button>
-                          <a href={m.image} download={`chat-${m.id}.jpg`} className="btn btn-sm btn-gray" style={{ textDecoration: "none" }}>
+                          <a
+                            href={m.image}
+                            download={`chat-${m.id}.jpg`}
+                            className="btn btn-sm btn-gray"
+                            style={{ textDecoration: "none" }}
+                          >
                             ⬇️ Lưu ảnh
                           </a>
                         </div>
                       </div>
                     )}
                     {m.location?.url && (
-                      <a href={m.location.url} target="_blank" rel="noreferrer" className="map-link">
+                      <a
+                        href={m.location.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="map-link"
+                      >
                         📍 Mở vị trí trên Google Maps ({m.location.lat}, {m.location.lng})
                       </a>
                     )}
@@ -1096,13 +1221,20 @@ export default function Page() {
             {pubImage && (
               <div style={{ marginBottom: 8 }}>
                 <img src={pubImage} alt="" className="chat-img" onClick={() => setPreviewImg(pubImage)} />
-                <button type="button" className="btn btn-sm btn-gray" style={{ marginTop: 4 }} onClick={() => setPubImage("")}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gray"
+                  style={{ marginTop: 4 }}
+                  onClick={() => setPubImage("")}
+                >
                   Xóa ảnh
                 </button>
               </div>
             )}
             {pubLocation && (
-              <div className="ok">📍 Vị trí đã chọn: {pubLocation.lat}, {pubLocation.lng}</div>
+              <div className="ok">
+                📍 Vị trí đã chọn: {pubLocation.lat}, {pubLocation.lng}
+              </div>
             )}
 
             <form onSubmit={handleSendPublic} className="composer-dock">
@@ -1119,7 +1251,11 @@ export default function Page() {
                     }}
                   />
                 </label>
-                <button type="button" className="btn btn-sm btn-gray" onClick={() => pickLocation(setPubLocation)}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gray"
+                  onClick={() => pickLocation(setPubLocation)}
+                >
                   📍 Gửi vị trí (Google Maps)
                 </button>
               </div>
@@ -1131,7 +1267,9 @@ export default function Page() {
                   onChange={(e) => setPubText(e.target.value)}
                   placeholder="Nhập tin nhắn kênh chung..."
                 />
-                <button type="submit" className="btn">Gửi</button>
+                <button type="submit" className="btn">
+                  Gửi
+                </button>
               </div>
             </form>
           </div>
@@ -1140,44 +1278,80 @@ export default function Page() {
         {tab === "dm" && (
           <div className="card">
             <div className="sub" style={{ marginBottom: 10 }}>
-              Chat riêng 1-1: Admin xem được mọi đoạn chat riêng của thành viên; thành viên nhắn với Admin hoặc thành viên khác.
+              Chat riêng 1-1: Gõ tên để tìm người cần nhắn hoặc xem đoạn chat riêng.
             </div>
 
             {(store.dmMutedAll || liveMe.mutedDm) && !isAdmin && (
               <div className="err">Bạn đang bị cấm nhắn tin riêng / chat với Admin.</div>
             )}
 
-            {isAdmin ? (
-              <div className="row" style={{ marginBottom: 12 }}>
-                <div style={{ flex: 1, minWidth: 160 }}>
-                  <label className="label">Người gửi / Bên A:</label>
-                  <select className="input" value={dmPersonA} onChange={(e) => setDmPersonA(e.target.value)}>
-                    {allUsersList.map((u) => (
-                      <option key={u.username} value={u.username}>{u.username}</option>
-                    ))}
-                  </select>
-                </div>
-                <div style={{ flex: 1, minWidth: 160 }}>
-                  <label className="label">Người nhận / Bên B:</label>
-                  <select className="input" value={dmPersonB} onChange={(e) => setDmPersonB(e.target.value)}>
-                    {allUsersList.map((u) => (
-                      <option key={u.username} value={u.username}>{u.username}</option>
-                    ))}
-                  </select>
-                </div>
+            <div className="field">
+              <label className="label">
+                {isAdmin
+                  ? `Tìm tên người cần nhắn / soi chat (Đang chọn: ${dmPersonA || currentUser.username} ↔ ${dmPersonB || "chưa chọn"}):`
+                  : `Tìm tên người cần nhắn riêng (Đang chọn: ${dmPersonB || "chưa chọn"}):`}
+              </label>
+              <input
+                className="input"
+                value={dmSearchQuery}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDmSearchQuery(val);
+                  const exactOrFirst = allUsersList.find(
+                    (u) =>
+                      u.username !== currentUser.username &&
+                      u.username.toLowerCase().includes(val.trim().toLowerCase())
+                  );
+                  if (val.trim() && exactOrFirst) {
+                    setDmPersonB(exactOrFirst.username);
+                  }
+                }}
+                placeholder="Gõ tên để tìm (VD: NGUYỄN THẾ GIANG hoặc tên thành viên)..."
+              />
+              <div className="online-list" style={{ marginTop: 8 }}>
+                {candidatePartners.map((u) => (
+                  <button
+                    key={u.username}
+                    type="button"
+                    className={`user-chip ${dmPersonB === u.username ? "selected" : ""}`}
+                    onClick={() => {
+                      setDmPersonB(u.username);
+                      setDmSearchQuery(u.username);
+                    }}
+                  >
+                    <span>{u.username}</span>
+                    {u.verified && (
+                      <span className="tick" style={{ width: 13, height: 13, fontSize: 8 }}>
+                        ✓
+                      </span>
+                    )}
+                    {u.online && (
+                      <span className="online-pill">
+                        <span className="dot" />
+                        online
+                      </span>
+                    )}
+                  </button>
+                ))}
               </div>
-            ) : (
+            </div>
+
+            {isAdmin && (
               <div className="field">
-                <label className="label">Nhắn riêng tới:</label>
-                <select className="input" value={dmPersonB} onChange={(e) => setDmPersonB(e.target.value)}>
-                  {allUsersList
-                    .filter((u) => u.username !== currentUser.username)
-                    .map((u) => (
-                      <option key={u.username} value={u.username}>
-                        {u.username} {u.role === "admin" ? "(Admin)" : ""}
-                      </option>
-                    ))}
-                </select>
+                <label className="label">Gõ tên bên A (để xem chat riêng giữa 2 thành viên):</label>
+                <input
+                  className="input"
+                  value={dmPersonA}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDmPersonA(val);
+                    const matched = allUsersList.find((u) =>
+                      u.username.toLowerCase().includes(val.trim().toLowerCase())
+                    );
+                    if (matched) setDmPersonA(matched.username);
+                  }}
+                  placeholder="Gõ tên bên A (mặc định NGUYỄN THẾ GIANG)..."
+                />
               </div>
             )}
 
@@ -1199,17 +1373,31 @@ export default function Page() {
                           onClick={() => setPreviewImg(m.image)}
                         />
                         <div className="row" style={{ marginTop: 4 }}>
-                          <button type="button" className="btn btn-sm btn-gray" onClick={() => setPreviewImg(m.image)}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-gray"
+                            onClick={() => setPreviewImg(m.image)}
+                          >
                             🔍 Xem ảnh
                           </button>
-                          <a href={m.image} download={`dm-${m.id}.jpg`} className="btn btn-sm btn-gray" style={{ textDecoration: "none" }}>
+                          <a
+                            href={m.image}
+                            download={`dm-${m.id}.jpg`}
+                            className="btn btn-sm btn-gray"
+                            style={{ textDecoration: "none" }}
+                          >
                             ⬇️ Lưu ảnh
                           </a>
                         </div>
                       </div>
                     )}
                     {m.location?.url && (
-                      <a href={m.location.url} target="_blank" rel="noreferrer" className="map-link">
+                      <a
+                        href={m.location.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="map-link"
+                      >
                         📍 Mở Google Maps
                       </a>
                     )}
@@ -1226,13 +1414,20 @@ export default function Page() {
             {dmImage && (
               <div style={{ marginBottom: 8 }}>
                 <img src={dmImage} alt="" className="chat-img" onClick={() => setPreviewImg(dmImage)} />
-                <button type="button" className="btn btn-sm btn-gray" style={{ marginTop: 4 }} onClick={() => setDmImage("")}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gray"
+                  style={{ marginTop: 4 }}
+                  onClick={() => setDmImage("")}
+                >
                   Xóa ảnh
                 </button>
               </div>
             )}
             {dmLocation && (
-              <div className="ok">📍 Vị trí đã chọn: {dmLocation.lat}, {dmLocation.lng}</div>
+              <div className="ok">
+                📍 Vị trí đã chọn: {dmLocation.lat}, {dmLocation.lng}
+              </div>
             )}
 
             <form onSubmit={handleSendDirect} className="composer-dock">
@@ -1249,7 +1444,11 @@ export default function Page() {
                     }}
                   />
                 </label>
-                <button type="button" className="btn btn-sm btn-gray" onClick={() => pickLocation(setDmLocation)}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gray"
+                  onClick={() => pickLocation(setDmLocation)}
+                >
                   📍 Vị trí
                 </button>
               </div>
@@ -1259,9 +1458,11 @@ export default function Page() {
                   style={{ flex: 1 }}
                   value={dmText}
                   onChange={(e) => setDmText(e.target.value)}
-                  placeholder="Nhắn tin riêng..."
+                  placeholder={`Nhắn tin tới ${dmPersonB || "..."}...`}
                 />
-                <button type="submit" className="btn btn-green">Gửi</button>
+                <button type="submit" className="btn btn-green">
+                  Gửi
+                </button>
               </div>
             </form>
           </div>
@@ -1269,7 +1470,10 @@ export default function Page() {
 
         {tab === "group" && (
           <div className="card">
-            <form onSubmit={handleCreateGroup} style={{ marginBottom: 14, paddingBottom: 12, borderBottom: "1px solid #1e293b" }}>
+            <form
+              onSubmit={handleCreateGroup}
+              style={{ marginBottom: 14, paddingBottom: 12, borderBottom: "1px solid #1e293b" }}
+            >
               <div className="label">Tạo nhóm chat nhiều người:</div>
               <div className="row" style={{ marginBottom: 8 }}>
                 <input
@@ -1279,13 +1483,30 @@ export default function Page() {
                   onChange={(e) => setNewGroupName(e.target.value)}
                   placeholder="Tên nhóm (VD: Team Giải Bài Tập)"
                 />
-                <button type="submit" className="btn">Tạo nhóm</button>
+                <button type="submit" className="btn">
+                  Tạo nhóm
+                </button>
               </div>
+              <input
+                className="input"
+                style={{ marginBottom: 8 }}
+                value={groupMemberSearch}
+                onChange={(e) => setGroupMemberSearch(e.target.value)}
+                placeholder="Gõ tên để lọc thành viên thêm vào nhóm..."
+              />
               <div className="row">
                 {allUsersList
-                  .filter((u) => u.username !== currentUser.username)
+                  .filter(
+                    (u) =>
+                      u.username !== currentUser.username &&
+                      (!groupMemberSearch.trim() ||
+                        u.username.toLowerCase().includes(groupMemberSearch.trim().toLowerCase()))
+                  )
                   .map((u) => (
-                    <label key={u.username} className="user-chip" style={{ cursor: "pointer" }}>
+                    <label
+                      key={u.username}
+                      className={`user-chip ${selectedMembers.includes(u.username) ? "selected" : ""}`}
+                    >
                       <input
                         type="checkbox"
                         checked={selectedMembers.includes(u.username)}
@@ -1300,7 +1521,11 @@ export default function Page() {
             {(store.groups || []).length > 0 && (
               <div className="field">
                 <label className="label">Chọn nhóm đang tham gia:</label>
-                <select className="input" value={activeGroup?.id || ""} onChange={(e) => setActiveGroupId(e.target.value)}>
+                <select
+                  className="input"
+                  value={activeGroup?.id || ""}
+                  onChange={(e) => setActiveGroupId(e.target.value)}
+                >
                   {(store.groups || []).map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.name} ({g.members.length} thành viên)
@@ -1313,12 +1538,16 @@ export default function Page() {
             {activeGroup ? (
               <>
                 <div className="sub" style={{ marginBottom: 8 }}>
-                  Nhóm <strong>{activeGroup.name}</strong> • Thành viên: {activeGroup.members.join(", ")}
+                  Nhóm <strong>{activeGroup.name}</strong> • Thành viên:{" "}
+                  {activeGroup.members.join(", ")}
                 </div>
 
                 <div className="chat-box">
                   {(activeGroup.messages || []).map((m) => (
-                    <div key={m.id} className={`bubble ${m.sender === currentUser.username ? "user" : "ai"}`}>
+                    <div
+                      key={m.id}
+                      className={`bubble ${m.sender === currentUser.username ? "user" : "ai"}`}
+                    >
                       <div style={{ fontSize: 11, opacity: 0.8, marginBottom: 3 }}>
                         <strong>{m.sender}</strong> • {m.time}
                       </div>
@@ -1332,17 +1561,31 @@ export default function Page() {
                             onClick={() => setPreviewImg(m.image)}
                           />
                           <div className="row" style={{ marginTop: 4 }}>
-                            <button type="button" className="btn btn-sm btn-gray" onClick={() => setPreviewImg(m.image)}>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-gray"
+                              onClick={() => setPreviewImg(m.image)}
+                            >
                               🔍 Xem ảnh
                             </button>
-                            <a href={m.image} download={`group-${m.id}.jpg`} className="btn btn-sm btn-gray" style={{ textDecoration: "none" }}>
+                            <a
+                              href={m.image}
+                              download={`group-${m.id}.jpg`}
+                              className="btn btn-sm btn-gray"
+                              style={{ textDecoration: "none" }}
+                            >
                               ⬇️ Lưu ảnh
                             </a>
                           </div>
                         </div>
                       )}
                       {m.location?.url && (
-                        <a href={m.location.url} target="_blank" rel="noreferrer" className="map-link">
+                        <a
+                          href={m.location.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="map-link"
+                        >
                           📍 Mở vị trí Google Maps
                         </a>
                       )}
@@ -1353,13 +1596,20 @@ export default function Page() {
                 {grpImage && (
                   <div style={{ marginBottom: 8 }}>
                     <img src={grpImage} alt="" className="chat-img" onClick={() => setPreviewImg(grpImage)} />
-                    <button type="button" className="btn btn-sm btn-gray" style={{ marginTop: 4 }} onClick={() => setGrpImage("")}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-gray"
+                      style={{ marginTop: 4 }}
+                      onClick={() => setGrpImage("")}
+                    >
                       Xóa ảnh
                     </button>
                   </div>
                 )}
                 {grpLocation && (
-                  <div className="ok">📍 Vị trí đã chọn: {grpLocation.lat}, {grpLocation.lng}</div>
+                  <div className="ok">
+                    📍 Vị trí đã chọn: {grpLocation.lat}, {grpLocation.lng}
+                  </div>
                 )}
 
                 <form onSubmit={handleSendGroup} className="composer-dock">
@@ -1376,7 +1626,11 @@ export default function Page() {
                         }}
                       />
                     </label>
-                    <button type="button" className="btn btn-sm btn-gray" onClick={() => pickLocation(setGrpLocation)}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-gray"
+                      onClick={() => pickLocation(setGrpLocation)}
+                    >
                       📍 Gửi vị trí
                     </button>
                   </div>
@@ -1388,7 +1642,9 @@ export default function Page() {
                       onChange={(e) => setGrpText(e.target.value)}
                       placeholder="Nhắn tin trong nhóm..."
                     />
-                    <button type="submit" className="btn btn-green">Gửi</button>
+                    <button type="submit" className="btn btn-green">
+                      Gửi
+                    </button>
                   </div>
                 </form>
               </>
@@ -1400,14 +1656,31 @@ export default function Page() {
 
         {tab === "admin" && isAdmin && (
           <div className="card">
-            <h2 className="title" style={{ fontSize: 17 }}>Bảng quản trị Admin</h2>
+            <h2 className="title" style={{ fontSize: 17 }}>
+              Bảng quản trị Admin
+            </h2>
             {adminNotice && <div className="ok">{adminNotice}</div>}
 
             <div className="row" style={{ marginBottom: 12 }}>
-              <button type="button" className="btn btn-amber" onClick={() => handleAdminOp("toggle_mute_public_all")}>
+              <button
+                type="button"
+                className="btn btn-red"
+                onClick={() => handleAdminOp("toggle_maintenance")}
+              >
+                {store.maintenance ? "Tắt chế độ Bảo trì" : "Bật chế độ Bảo trì"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-amber"
+                onClick={() => handleAdminOp("toggle_mute_public_all")}
+              >
                 {store.publicMutedAll ? "Mở Kênh Chat toàn server" : "Cấm Kênh Chat toàn server"}
               </button>
-              <button type="button" className="btn btn-amber" onClick={() => handleAdminOp("toggle_mute_dm_all")}>
+              <button
+                type="button"
+                className="btn btn-amber"
+                onClick={() => handleAdminOp("toggle_mute_dm_all")}
+              >
                 {store.dmMutedAll ? "Mở Chat Admin / Nhắn riêng" : "Cấm Chat Admin / Nhắn riêng"}
               </button>
             </div>
@@ -1438,13 +1711,27 @@ export default function Page() {
 
             {fullUsers.map((u) => (
               <div key={u.username} className="secret-box">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 6,
+                  }}
+                >
                   <div>
                     <strong>{u.username}</strong>
                     {u.verified && <span className="tick">✓</span>}
-                    {u.online && <span className="online-pill" style={{ marginLeft: 8 }}><span className="dot" />online</span>}
+                    {u.online && (
+                      <span className="online-pill" style={{ marginLeft: 8 }}>
+                        <span className="dot" />
+                        online
+                      </span>
+                    )}
                     <div style={{ color: "#94a3b8", marginTop: 3 }}>
-                      TK: <code>{u.username}</code> | MK: <code>{u.password}</code> | Lượt AI hôm nay: {u.aiCount || 0}
+                      TK: <code>{u.username}</code> | MK: <code>{u.password}</code> | Lượt AI hôm
+                      nay: {u.aiCount || 0}
                     </div>
                     <div style={{ fontSize: 11, color: "#fbbf24", marginTop: 2 }}>
                       {u.banned ? "Đang bị BAN" : ""}
@@ -1455,19 +1742,39 @@ export default function Page() {
 
                   {u.username !== currentUser.username && (
                     <div className="row">
-                      <button type="button" className="btn btn-sm" onClick={() => handleAdminOp("toggle_verify", u.username)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => handleAdminOp("toggle_verify", u.username)}
+                      >
                         {u.verified ? "Gỡ Tick Xanh" : "Tặng Tick Xanh"}
                       </button>
-                      <button type="button" className="btn btn-sm btn-amber" onClick={() => handleAdminOp("toggle_mute_public", u.username)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-amber"
+                        onClick={() => handleAdminOp("toggle_mute_public", u.username)}
+                      >
                         {u.mutedPublic ? "Mở Kênh Chat" : "Cấm Kênh Chat"}
                       </button>
-                      <button type="button" className="btn btn-sm btn-amber" onClick={() => handleAdminOp("toggle_mute_dm", u.username)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-amber"
+                        onClick={() => handleAdminOp("toggle_mute_dm", u.username)}
+                      >
                         {u.mutedDm ? "Mở Chat Admin" : "Cấm Chat Admin"}
                       </button>
-                      <button type="button" className="btn btn-sm btn-red" onClick={() => handleAdminOp("toggle_ban", u.username)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-red"
+                        onClick={() => handleAdminOp("toggle_ban", u.username)}
+                      >
                         {u.banned ? "Mở nick" : "BAN nick"}
                       </button>
-                      <button type="button" className="btn btn-sm btn-gray" onClick={() => handleAdminOp("kick_user", u.username)}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-gray"
+                        onClick={() => handleAdminOp("kick_user", u.username)}
+                      >
                         Kick
                       </button>
                     </div>

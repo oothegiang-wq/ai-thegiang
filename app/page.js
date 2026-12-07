@@ -1,8 +1,57 @@
 "use client";
 import { useEffect, useState } from "react";
 
-const SAVED_ACCOUNTS_KEY = "ai_thegiang_saved_accounts_v2";
-const ACTIVE_SESSION_KEY = "ai_thegiang_active_session_v2";
+const SAVED_ACCOUNTS_KEY = "ai_thegiang_saved_accounts_v3";
+const ACTIVE_SESSION_KEY = "ai_thegiang_active_session_v3";
+const AI_CHAT_PREFIX = "ai_thegiang_ai_chat_24h_";
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+function defaultAiGreeting() {
+  return [
+    {
+      role: "ai",
+      text: "Chào bạn! Mình là Trợ Lý AI của AI-TheGiang. Lịch sử hội thoại tự động làm mới sau 24 giờ. Bạn có thể nhắn tin hỏi đáp, gửi ảnh giải bài tập hoặc hỗ trợ ghép/xử lý ảnh nhé.",
+      image: "",
+    },
+  ];
+}
+
+function loadAiHistoryForUser(username) {
+  if (!username || typeof window === "undefined") return defaultAiGreeting();
+  try {
+    const raw = localStorage.getItem(`${AI_CHAT_PREFIX}${username}`);
+    if (!raw) return defaultAiGreeting();
+    const parsed = JSON.parse(raw);
+    if (!parsed?.createdAt || Date.now() - parsed.createdAt >= TWENTY_FOUR_HOURS_MS) {
+      const fresh = { createdAt: Date.now(), messages: defaultAiGreeting() };
+      localStorage.setItem(`${AI_CHAT_PREFIX}${username}`, JSON.stringify(fresh));
+      return fresh.messages;
+    }
+    return Array.isArray(parsed.messages) && parsed.messages.length > 0
+      ? parsed.messages
+      : defaultAiGreeting();
+  } catch {
+    return defaultAiGreeting();
+  }
+}
+
+function saveAiHistoryForUser(username, messages) {
+  if (!username || typeof window === "undefined") return;
+  try {
+    const raw = localStorage.getItem(`${AI_CHAT_PREFIX}${username}`);
+    let createdAt = Date.now();
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.createdAt && Date.now() - parsed.createdAt < TWENTY_FOUR_HOURS_MS) {
+        createdAt = parsed.createdAt;
+      }
+    }
+    localStorage.setItem(
+      `${AI_CHAT_PREFIX}${username}`,
+      JSON.stringify({ createdAt, messages })
+    );
+  } catch {}
+}
 
 function fileToDataUrl(file, maxSize = 900) {
   return new Promise((resolve, reject) => {
@@ -47,14 +96,8 @@ export default function Page() {
     directMessages: [],
   });
 
-  // Trợ lý AI dạng chat hội thoại
-  const [aiMessages, setAiMessages] = useState([
-    {
-      role: "ai",
-      text: "Chào bạn! Mình là Trợ Lý AI của AI-TheGiang. Bạn có thể nhắn tin hỏi đáp, gửi ảnh làm bài tập hoặc yêu cầu hỗ trợ ghép/xử lý ảnh nhé.",
-      image: "",
-    },
-  ]);
+  // Trợ lý AI dạng chat hội thoại (tự động reset sau 24h)
+  const [aiMessages, setAiMessages] = useState(defaultAiGreeting);
   const [aiInput, setAiInput] = useState("");
   const [aiImage, setAiImage] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
@@ -140,6 +183,7 @@ export default function Page() {
               setCurrentUser(data.user);
               setCurrentPass(act.password);
               setStore(data.store);
+              setAiMessages(loadAiHistoryForUser(data.user.username));
               if (data.user.role === "admin") {
                 loadAdminSecrets(data.user.username, act.password);
               }
@@ -163,6 +207,7 @@ export default function Page() {
     if (!currentUser) return;
     const interval = setInterval(async () => {
       await syncServer(currentUser.username);
+      setAiMessages(loadAiHistoryForUser(currentUser.username));
       if (currentUser.role === "admin") {
         loadAdminSecrets(currentUser.username, currentPass);
       }
@@ -204,6 +249,7 @@ export default function Page() {
     setCurrentUser(userObj);
     setCurrentPass(pWord);
     setStore(data.store);
+    setAiMessages(loadAiHistoryForUser(userObj.username));
     localStorage.setItem(
       ACTIVE_SESSION_KEY,
       JSON.stringify({ username: userObj.username, password: pWord })
@@ -370,13 +416,16 @@ export default function Page() {
     e.preventDefault();
     if ((!aiInput.trim() && !aiImage) || aiBusy) return;
 
+    const baseHistory = loadAiHistoryForUser(currentUser.username);
     const userMsg = {
       role: "user",
       text: aiInput.trim(),
       image: aiImage,
     };
-    const nextHistory = [...aiMessages, userMsg];
+    const nextHistory = [...baseHistory, userMsg];
     setAiMessages(nextHistory);
+    saveAiHistoryForUser(currentUser.username, nextHistory);
+
     setAiInput("");
     setAiImage("");
     setAiBusy(true);
@@ -394,23 +443,21 @@ export default function Page() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        setAiMessages((prev) => [
-          ...prev,
-          { role: "ai", text: data.error || "Không nhận được phản hồi từ AI.", image: "" },
-        ]);
-      } else {
-        setAiMessages((prev) => [
-          ...prev,
-          { role: "ai", text: data.reply || "Không có phản hồi.", image: "" },
-        ]);
-        await syncServer(currentUser.username);
-      }
+      const replyText = !res.ok
+        ? data.error || "Không nhận được phản hồi từ AI."
+        : data.reply || "Không có phản hồi.";
+
+      const finalHistory = [...nextHistory, { role: "ai", text: replyText, image: "" }];
+      setAiMessages(finalHistory);
+      saveAiHistoryForUser(currentUser.username, finalHistory);
+      if (res.ok) await syncServer(currentUser.username);
     } catch {
-      setAiMessages((prev) => [
-        ...prev,
+      const errHistory = [
+        ...nextHistory,
         { role: "ai", text: "Lỗi kết nối máy chủ khi gọi AI.", image: "" },
-      ]);
+      ];
+      setAiMessages(errHistory);
+      saveAiHistoryForUser(currentUser.username, errHistory);
     } finally {
       setAiBusy(false);
     }
@@ -486,10 +533,11 @@ export default function Page() {
     .msg-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; }
     .chat-img { max-width: 220px; max-height: 220px; border-radius: 10px; margin-top: 6px; display: block; object-fit: cover; }
     .map-link { display: inline-block; margin-top: 6px; color: #38bdf8; font-weight: 700; font-size: 12px; text-decoration: none; }
-    .online-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .online-list { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
     .user-chip { background: #070b14; border: 1px solid #1e293b; border-radius: 999px; padding: 5px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
     .secret-box { background: #070b14; border: 1px solid #334155; border-radius: 12px; padding: 10px; margin-bottom: 8px; font-size: 12px; }
     .saved-item { display: flex; justify-content: space-between; align-items: center; background: #070b14; border: 1px solid #1e293b; border-radius: 11px; padding: 8px 12px; margin-top: 8px; font-size: 12px; }
+    .composer-dock { border-top: 1px solid #1e293b; padding-top: 10px; margin-top: 4px; }
   `;
 
   if (booting) {
@@ -695,7 +743,7 @@ export default function Page() {
         {tab === "ai" && (
           <div className="card">
             <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 10 }}>
-              Hạn mức: <strong>{quotaText}</strong> — Hỗ trợ giải bài tập, hỏi đáp & gửi ảnh ghép/xử lý.
+              Hạn mức: <strong>{quotaText}</strong> • Tự động reset lịch sử sau 24 giờ • Luôn hiển thị
             </div>
             <div className="chat-box">
               {aiMessages.map((m, idx) => (
@@ -715,7 +763,7 @@ export default function Page() {
               </div>
             )}
 
-            <form onSubmit={handleAskAi}>
+            <form onSubmit={handleAskAi} className="composer-dock">
               <div className="row" style={{ marginBottom: 8 }}>
                 <label className="btn btn-sm btn-gray" style={{ cursor: "pointer" }}>
                   📷 Chọn ảnh (bài tập / ghép ảnh)
@@ -800,7 +848,7 @@ export default function Page() {
               </div>
             )}
 
-            <form onSubmit={handleSendPublic}>
+            <form onSubmit={handleSendPublic} className="composer-dock">
               <div className="row" style={{ marginBottom: 8 }}>
                 <label className="btn btn-sm btn-gray" style={{ cursor: "pointer" }}>
                   🖼️ Gửi ảnh
@@ -889,7 +937,7 @@ export default function Page() {
               <div className="ok">📍 Vị trí đã gắn: {dmLocation.lat}, {dmLocation.lng}</div>
             )}
 
-            <form onSubmit={handleSendDirect}>
+            <form onSubmit={handleSendDirect} className="composer-dock">
               <div className="row" style={{ marginBottom: 8 }}>
                 <label className="btn btn-sm btn-gray" style={{ cursor: "pointer" }}>
                   🖼️ Gửi ảnh
@@ -915,7 +963,7 @@ export default function Page() {
                   onChange={(e) => setDmText(e.target.value)}
                   placeholder="Nhắn tin riêng cho Admin..."
                 />
-                <button type="submit" className="btn btn-green">Gửi riêng</button>
+                <button type="submit" className="btn btn-green">Gửi</button>
               </div>
             </form>
           </div>

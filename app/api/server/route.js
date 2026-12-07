@@ -79,6 +79,56 @@ function sanitizePublic(requesterName) {
   };
 }
 
+async function callGeminiWithFallback(apiKey, payload) {
+  const models = [
+    "models/gemini-3.5-flash-lite",
+    "models/gemini-2.5-flash-lite",
+    "models/gemini-2.0-flash",
+  ];
+
+  let lastStatus = 503;
+  let lastMsg = "Máy chủ Google AI đang bận.";
+
+  for (const modelName of models) {
+    const endpoint = apiKey.startsWith("AIza")
+      ? `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`
+      : `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent`;
+
+    const headers = { "Content-Type": "application/json" };
+    if (!apiKey.startsWith("AIza")) headers["x-goog-api-key"] = apiKey;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+
+      if (res.ok) {
+        const text =
+          data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+          "AI không xuất ra nội dung văn bản.";
+        return { ok: true, text };
+      }
+
+      lastStatus = res.status;
+      lastMsg = data?.error?.message || `Lỗi ${res.status}`;
+
+      if (res.status === 503 || res.status === 429) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      break;
+    }
+  }
+
+  return {
+    ok: false,
+    errorText: `Lỗi từ Google AI (${lastStatus}): ${lastMsg}`,
+  };
+}
+
 export async function GET(req) {
   const { searchParams } = new URL(req.url);
   const viewer = (searchParams.get("user") || "").trim();
@@ -93,7 +143,6 @@ export async function POST(req) {
     const body = await req.json();
     const { action } = body;
 
-    // 1. Đăng ký tài khoản mới
     if (action === "register") {
       const username = (body.username || "").trim();
       const password = (body.password || "").trim();
@@ -126,12 +175,11 @@ export async function POST(req) {
 
       return NextResponse.json({
         ok: true,
-        user: db.users[username],
+        user: { ...db.users[username], password: "" },
         store: sanitizePublic(username),
       });
     }
 
-    // 2. Đăng nhập bắt buộc đúng tài khoản + mật khẩu
     if (action === "login") {
       const username = (body.username || "").trim();
       const password = (body.password || "").trim();
@@ -161,7 +209,6 @@ export async function POST(req) {
       });
     }
 
-    // 3. Cập nhật Avatar
     if (action === "update_avatar") {
       const { username, avatar } = body;
       if (!db.users[username]) {
@@ -172,7 +219,6 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, store: sanitizePublic(username) });
     }
 
-    // 4. Gửi tin nhắn kênh chung (Chữ / Ảnh / Vị trí GPS)
     if (action === "send_public") {
       const { sender, text, image, location } = body;
       const user = db.users[sender];
@@ -201,7 +247,6 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, store: sanitizePublic(user.username) });
     }
 
-    // 5. Chat riêng 1-1 với Admin + Trạng thái Đã đọc
     if (action === "send_direct") {
       const { sender, roomUser, text, image, location } = body;
       const user = db.users[sender];
@@ -238,7 +283,6 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, store: sanitizePublic(reader) });
     }
 
-    // 6. Bảng điều khiển Admin (Xem toàn bộ TK + MK, Ban/Mở, Kick, Cấm chat, Cấp tick xanh)
     if (action === "admin_panel") {
       const { adminUser, adminPass, op, target } = body;
       if (!isAdminUser(adminUser || "", adminPass || "")) {
@@ -273,7 +317,6 @@ export async function POST(req) {
       });
     }
 
-    // 7. Hỏi AI dạng hội thoại + hỗ trợ đọc/giải bài tập/ghép mô tả ảnh + giới hạn 20 lượt/ngày nếu chưa có tick xanh
     if (action === "ask_ai") {
       const { username, prompt, imageData, history } = body;
       const user = db.users[username];
@@ -297,16 +340,16 @@ export async function POST(req) {
 
       const apiKey = (process.env.GEMINI_API_KEY || "").trim();
       if (!apiKey) {
-        return NextResponse.json({
-          reply: "Chưa cấu hình GEMINI_API_KEY trên Vercel.",
-        });
+        return NextResponse.json({ reply: "Chưa cấu hình GEMINI_API_KEY trên Vercel." });
       }
 
       const parts = [];
       if (prompt?.trim()) {
         parts.push({ text: prompt.trim() });
       } else if (imageData) {
-        parts.push({ text: "Hãy phân tích, giải bài tập hoặc hỗ trợ xử lý chi tiết bức ảnh này bằng tiếng Việt." });
+        parts.push({
+          text: "Hãy phân tích, giải bài tập hoặc hỗ trợ xử lý chi tiết bức ảnh này bằng tiếng Việt.",
+        });
       }
 
       if (imageData && imageData.startsWith("data:image/")) {
@@ -328,45 +371,26 @@ export async function POST(req) {
       }
       contents.push({ role: "user", parts });
 
-      const modelName = "models/gemini-3.5-flash-lite";
-      const endpoint = apiKey.startsWith("AIza")
-        ? `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`
-        : `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent`;
-
-      const headers = { "Content-Type": "application/json" };
-      if (!apiKey.startsWith("AIza")) headers["x-goog-api-key"] = apiKey;
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [
-              {
-                text: "Bạn là trợ lý AI thông minh của hệ thống AI-TheGiang. Trả lời tự nhiên, rõ ràng bằng tiếng Việt, hỗ trợ giải mọi bài tập, viết nội dung, phân tích ảnh và hướng dẫn chi tiết ý tưởng ghép/chỉnh sửa ảnh.",
-              },
-            ],
-          },
-          contents,
-        }),
+      const result = await callGeminiWithFallback(apiKey, {
+        systemInstruction: {
+          parts: [
+            {
+              text: "Bạn là trợ lý AI thông minh của hệ thống AI-TheGiang. Trả lời chi tiết, chính xác, giải thích rõ ràng các bài tập khó, sáng tác hay và hướng dẫn chi tiết ý tưởng ghép/xử lý ảnh bằng tiếng Việt.",
+            },
+          ],
+        },
+        contents,
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        return NextResponse.json({
-          reply: `Lỗi từ Google AI (${res.status}): ${data?.error?.message || "Kiểm tra lại API Key"}`,
-        });
+      if (!result.ok) {
+        return NextResponse.json({ reply: result.errorText });
       }
 
       user.aiCount += 1;
       user.lastActive = Date.now();
 
-      const reply =
-        data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-        "AI không xuất ra nội dung văn bản.";
-
       return NextResponse.json({
-        reply,
+        reply: result.text,
         aiCount: user.aiCount,
         verified: user.verified,
       });
